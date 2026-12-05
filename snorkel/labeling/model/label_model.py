@@ -5,6 +5,7 @@ from itertools import chain
 from typing import Any, DefaultDict, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 import numpy as np
+from scipy import sparse
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -158,6 +159,13 @@ class LabelModel(nn.Module, BaseLabeler):
         np.ndarray
             An [n,m*k] dense np.ndarray with values in {0,1}
         """
+        if sparse.issparse(L):
+            L_coo = L.tocoo()
+            mask = L_coo.data > 0
+            rows = L_coo.row[mask]
+            cols = L_coo.col[mask] * self.cardinality + (L_coo.data[mask].astype(int) - 1)
+            data = np.ones(rows.shape[0], dtype=np.float64)
+            return sparse.csc_matrix((data, (rows, cols)), shape=(self.n, self.m * self.cardinality))
         L_ind = np.zeros((self.n, self.m * self.cardinality))
         for y in range(1, self.cardinality + 1):
             # A[x::y] slices A starting at x at intervals of y
@@ -253,9 +261,10 @@ class LabelModel(nn.Module, BaseLabeler):
         """
         L_aug = self._get_augmented_label_matrix(L, higher_order=higher_order)
         self.d = L_aug.shape[1]
-        self.O = (
-            torch.from_numpy(L_aug.T @ L_aug / self.n).float().to(self.config.device)
-        )
+        O_mat = L_aug.T @ L_aug / self.n
+        if sparse.issparse(O_mat):
+            O_mat = O_mat.toarray()
+        self.O = torch.from_numpy(O_mat).float().to(self.config.device)
 
     def _init_params(self) -> None:
         r"""Initialize the learned params.
@@ -409,14 +418,18 @@ class LabelModel(nn.Module, BaseLabeler):
                [0., 1.],
                [0., 1.]])
         """
-        L_shift = L + 1  # convert to {0, 1, ..., k}
+        if sparse.issparse(L):
+            L_shift = L
+        else:
+            L_shift = L + 1  # convert to {0, 1, ..., k}
         self._set_constants(L_shift)
         L_aug = self._get_augmented_label_matrix(L_shift)
         mu = self.mu.cpu().detach().numpy()
         jtm = np.ones(L_aug.shape[1])
 
         # Note: We omit abstains, effectively assuming uniform distribution here
-        X = np.exp(L_aug @ np.diag(jtm) @ np.log(mu) + np.log(self.p))
+        log_mu_weighted = np.diag(jtm) @ np.log(mu)
+        X = np.exp(L_aug @ log_mu_weighted + np.log(self.p))
         Z = np.tile(X.sum(axis=1).reshape(-1, 1), self.cardinality)
         return X / Z
 
@@ -888,17 +901,25 @@ class LabelModel(nn.Module, BaseLabeler):
         # Set Logger
         self._set_logger()
 
-        L_shift = L_train + 1  # convert to {0, 1, ..., k}
-        if L_shift.max() > self.cardinality:
+        if sparse.issparse(L_train):
+            L_shift = L_train
+            max_val = int(L_shift.data.max()) if L_shift.nnz > 0 else 0
+        else:
+            L_shift = L_train + 1  # convert to {0, 1, ..., k}
+            max_val = int(L_shift.max())
+        if max_val > self.cardinality:
             raise ValueError(
-                f"L_train has cardinality {L_shift.max()}, cardinality={self.cardinality} passed in."
+                f"L_train has cardinality {max_val}, cardinality={self.cardinality} passed in."
             )
 
         self._set_constants(L_shift)
         self._set_class_balance(class_balance, Y_dev)
         self._create_tree()
-        lf_analysis = LFAnalysis(L_train)
-        self.coverage = lf_analysis.lf_coverages()
+        if sparse.issparse(L_train):
+            self.coverage = np.asarray((L_shift > 0).mean(axis=0)).ravel()
+        else:
+            lf_analysis = LFAnalysis(L_train)
+            self.coverage = lf_analysis.lf_coverages()
 
         # Compute O and initialize params
         if self.config.verbose:  # pragma: no cover
